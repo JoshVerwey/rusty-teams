@@ -98,7 +98,7 @@ pub enum OpenTarget {
     Conversation(String),
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Startup {
     pub switcher_query: Option<String>,
     pub composer_text: Option<String>,
@@ -112,8 +112,9 @@ pub fn install_globals(state: &Entity<AppState>, user_input: Arc<UserInput>, cx:
     cx.set_global(AppHooks {
         pop_out_chat: chat_pop_out::pop_out_chat,
         loaded_orgs: |cx| {
-            crate::loaded_orgs::handle(cx)
-                .map(|orgs| orgs.read(cx).states())
+            crate::loaded_accounts::handle(cx)
+                .map(|accounts| accounts.read(cx).states())
+                .or_else(|| crate::loaded_orgs::handle(cx).map(|orgs| orgs.read(cx).states()))
                 .unwrap_or_default()
         },
         activity_for,
@@ -121,9 +122,12 @@ pub fn install_globals(state: &Entity<AppState>, user_input: Arc<UserInput>, cx:
         quit_would_ask: crate::quit::would_ask,
         request_quit: |cx| crate::quit::request(crate::quit::QuitFrom::MainWindow, cx),
         main_window: |cx| {
-            cx.windows()
-                .into_iter()
-                .find(|handle| handle.downcast::<crate::loaded_orgs::MainRoot>().is_some())
+            cx.windows().into_iter().find(|handle| {
+                handle.downcast::<crate::loaded_orgs::MainRoot>().is_some()
+                    || handle
+                        .downcast::<crate::loaded_accounts::MainRoot>()
+                        .is_some()
+            })
         },
     });
     cx.set_global(RenderHooks {
@@ -836,7 +840,9 @@ impl AppShell {
             window_active: window.is_window_active(),
             composer_empty: conversation.composer_is_empty(cx),
             send_in_flight: conversation.send_in_flight(),
-            in_call: crate::loaded_orgs::call_holder(cx).is_some(),
+            in_call: crate::loaded_accounts::call_holder(cx)
+                .or_else(|| crate::loaded_orgs::call_holder(cx))
+                .is_some(),
         });
         // On Linux only the user restarts: the update dialog or the title bar button.
         if idle && cfg!(not(target_os = "linux")) {

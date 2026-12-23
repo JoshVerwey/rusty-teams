@@ -66,6 +66,7 @@ use crate::call::remote_command::{
     ADMIT_ALL_FLAG, CALL_FLAG, HANG_UP_FLAG, JOIN_FLAG, RemoteCommand, UNMUTE_FLAG,
 };
 use account_session::AccountSession;
+use state::accounts::{Accounts, TeamsAccount};
 use views::shell::{OpenTarget, Startup, bind_keys};
 
 const LINUX_APP_ID: &str = "rusty-teams";
@@ -270,6 +271,14 @@ fn main() {
     #[cfg(target_os = "linux")]
     app_base::linux_gpu::leave_sleeping_chips_alone();
     let account = store::account::process().clone();
+    // Several accounts in one window (ADR 0063). The list is read once at startup; with fewer than
+    // two accounts the app runs exactly as before — one session, the guest-org switcher.
+    let accounts = (!arguments.demo && arguments.database.is_none())
+        .then(|| Accounts::load_or_migrate(&account))
+        .flatten();
+    let multi_account = accounts
+        .as_ref()
+        .is_some_and(|accounts| accounts.accounts.len() >= 2);
     let mut sign_out_notice = None;
     if !arguments.demo && arguments.database.is_none() {
         let relaunch_value = std::env::var(updater::RELAUNCH_ENV).ok();
@@ -381,8 +390,9 @@ fn main() {
             cx.on_app_quit(move |cx| {
                 // The process ends after this: a call report still waiting for its
                 // diagnostics or for the writer task is written now, or it is lost.
-                let states = loaded_orgs::handle(cx)
-                    .map(|orgs| orgs.read(cx).states())
+                let states = loaded_accounts::handle(cx)
+                    .map(|accounts| accounts.read(cx).states())
+                    .or_else(|| loaded_orgs::handle(cx).map(|orgs| orgs.read(cx).states()))
                     .unwrap_or_default();
                 for state in states {
                     state.update(cx, |state, _| state.write_call_reports_on_quit());
@@ -434,7 +444,7 @@ fn main() {
             cx.set_global(views::app_hooks::UserActive(user_activity::track(
                 user_input.clone(),
             )));
-            views::shell::install_globals(&state, user_input, cx);
+            views::shell::install_globals(&state, user_input.clone(), cx);
             #[cfg(target_os = "macos")]
             mac_terminate::attach(&state, cx);
             #[cfg(target_os = "macos")]
@@ -450,7 +460,57 @@ fn main() {
             if let Some(events) = events {
                 events.forward(state.clone(), cx);
             }
-            loaded_orgs::install(state.clone(), guests, cx);
+            if multi_account {
+                // One live session per account, each its own sign-in, cache and browser profile
+                // (ADR 0063). The first is the state already open; the rest open beside it and keep
+                // syncing while the window shows one of them.
+                if let Some(accounts) = accounts {
+                    let mut pairs: Vec<(TeamsAccount, Entity<AppState>)> = Vec::new();
+                    if let Some(primary) = accounts
+                        .accounts
+                        .iter()
+                        .find(|account| accounts.is_primary(account))
+                        .cloned()
+                    {
+                        pairs.push((primary, state.clone()));
+                    }
+                    for team_account in accounts
+                        .accounts
+                        .iter()
+                        .filter(|account| !accounts.is_primary(account))
+                    {
+                        let mut extra =
+                            AccountSession::open(team_account.account(false), &arguments);
+                        #[cfg(windows)]
+                        extra.start(
+                            &arguments,
+                            &user_input,
+                            format!(
+                                "{} - {}",
+                                app_base::app_name(),
+                                app_base::ui_locale::tr("auth.sign_in")
+                            ),
+                        );
+                        #[cfg(not(windows))]
+                        extra.start(&arguments, &user_input);
+                        let store = extra.store.clone();
+                        let mode = extra.mode;
+                        let mut extra_events = None;
+                        let extra_state = cx.new(|_| {
+                            let mut extra_state = AppState::new(store, mode);
+                            extra_events = extra.connect(&mut extra_state);
+                            extra_state
+                        });
+                        if let Some(events) = extra_events {
+                            events.forward(extra_state.clone(), cx);
+                        }
+                        pairs.push((team_account.clone(), extra_state));
+                    }
+                    loaded_accounts::install(pairs, accounts.active_id(), cx);
+                }
+            } else {
+                loaded_orgs::install(state.clone(), guests, cx);
+            }
 
             // The main window decides when to quit (see `main_window`): closing it into
             // the tray leaves the app running without windows.
@@ -471,14 +531,29 @@ fn main() {
                     let state = state.clone();
                     let store = state.read(cx).store.clone();
                     let options = main_window_options(&store, cx);
-                    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
-                        cx.new(|cx| {
-                            window_placement::track_main_window(store, window, cx);
-                            loaded_orgs::MainRoot::new(open_target, startup, window, cx)
+                    let opened = if multi_account {
+                        let open_target = open_target.clone();
+                        let startup = startup.clone();
+                        gpui_kit::open_window(options, cx, move |window, cx| {
+                            cx.new(|cx| {
+                                window_placement::track_main_window(store, window, cx);
+                                loaded_accounts::MainRoot::new(open_target, startup, window, cx)
+                            })
                         })
-                    });
+                        .map(|(handle, _)| handle)
+                    } else {
+                        let open_target = open_target.clone();
+                        let startup = startup.clone();
+                        gpui_kit::open_window(options, cx, move |window, cx| {
+                            cx.new(|cx| {
+                                window_placement::track_main_window(store, window, cx);
+                                loaded_orgs::MainRoot::new(open_target, startup, window, cx)
+                            })
+                        })
+                        .map(|(handle, _)| handle)
+                    };
                     match opened {
-                        Ok((handle, _)) => Some(handle.into()),
+                        Ok(handle) => Some(handle.into()),
                         Err(error) => {
                             log::error!("failed to open the main window: {error}");
                             None

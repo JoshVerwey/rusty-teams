@@ -120,7 +120,9 @@ fn confirm_with(
         state.update(cx, |state, cx| state.raise_notice(tr(key), None, cx));
         return;
     }
-    let state = crate::loaded_orgs::call_or_shown(cx).unwrap_or_else(|| state.clone());
+    let state = crate::loaded_accounts::call_or_shown(cx)
+        .or_else(|| crate::loaded_orgs::call_or_shown(cx))
+        .unwrap_or_else(|| state.clone());
     let app = [("app", app_base::APP_NAME)];
     let mut description = tr_with("sign_out.body", &app);
     if let Some(change) = &change {
