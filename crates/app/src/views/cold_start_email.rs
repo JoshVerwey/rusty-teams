@@ -12,6 +12,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable as _, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::title_bar::{TITLE_BAR_HEIGHT, app_icon_image};
@@ -27,12 +28,28 @@ pub struct ColdStartEmailPrompt {
     app: Entity<AppState>,
     input: Entity<InputState>,
     checking: bool,
+    /// `true` when this prompt adds another account (ADR 0063) rather than serving the cold-start
+    /// email prompt: submitting adds the account and a cancel button is shown.
+    adding: bool,
     _subscription: Subscription,
     _account_change: Subscription,
 }
 
+/// Emitted by [`ColdStartEmailPrompt`] when the user dismisses the "add account" prompt without
+/// adding. The cold-start prompt never emits it — on a first run there is nothing to cancel.
+pub enum ColdStartEmailPromptEvent {
+    Cancelled,
+}
+
+impl EventEmitter<ColdStartEmailPromptEvent> for ColdStartEmailPrompt {}
+
 impl ColdStartEmailPrompt {
-    pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        app: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        adding: bool,
+    ) -> Self {
         let input = cx
             .new(|cx| InputState::new(window, cx).placeholder(tr("auth.email_prompt.placeholder")));
         input.update(cx, |state, cx| state.focus(window, cx));
@@ -42,6 +59,7 @@ impl ColdStartEmailPrompt {
             app,
             input,
             checking: false,
+            adding,
             _subscription: subscription,
             _account_change: account_change,
         }
@@ -94,8 +112,14 @@ impl ColdStartEmailPrompt {
         }
         self.checking = true;
         cx.notify();
-        self.app
-            .update(cx, |state, cx| state.submit_cold_start_email(email, cx));
+        let adding = self.adding;
+        self.app.update(cx, |state, cx| {
+            if adding {
+                state.add_account(email, cx);
+            } else {
+                state.submit_cold_start_email(email, cx);
+            }
+        });
         // The app relaunches once the realm lookup finishes, or asks through `on_app_changed`.
     }
 }
@@ -103,6 +127,7 @@ impl ColdStartEmailPrompt {
 impl Render for ColdStartEmailPrompt {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let checking = self.checking;
+        let adding = self.adding;
         let app_icon = crate::active_appearance::current(cx).app_icon;
         v_flex()
             .id("cold-start-email-prompt")
@@ -147,6 +172,18 @@ impl Render for ColdStartEmailPrompt {
                     .disabled(checking)
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             )
+            .when(adding, |this| {
+                this.child(
+                    Button::new("cold-start-email-cancel")
+                        .label(tr("common.cancel"))
+                        .disabled(checking)
+                        .on_click(
+                            cx.listener(|_, _, _, cx| {
+                                cx.emit(ColdStartEmailPromptEvent::Cancelled)
+                            }),
+                        ),
+                )
+            })
     }
 }
 
@@ -176,7 +213,7 @@ mod tests {
             let app = app.clone();
             let prompt = prompt.clone();
             move |window, cx| {
-                let view = cx.new(|cx| ColdStartEmailPrompt::new(app, window, cx));
+                let view = cx.new(|cx| ColdStartEmailPrompt::new(app, window, cx, false));
                 *prompt.borrow_mut() = Some(view.clone());
                 gpui_kit::base::Root::new(view, window, cx)
             }

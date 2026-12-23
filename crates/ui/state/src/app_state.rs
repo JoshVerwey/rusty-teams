@@ -172,6 +172,8 @@ pub enum AppEvent {
     Org(crate::org_actions::OrgRequest),
     /// For the window: show another account in place (ADR 0063).
     Account(crate::account_actions::AccountRequest),
+    /// For the window: open the "add another account" email prompt (ADR 0063).
+    AddAccount,
     /// User-visible state changed and no more specific event applies.
     /// Prefer [`AppState::changed`]. Plain `notify` stays for presence, typing,
     /// and call timers/chrome (call windows still observe those).
@@ -2977,6 +2979,110 @@ impl AppState {
             Err(error) => {
                 self.relaunch_failed(cx, "cold start email", &error.to_string());
             }
+        }
+    }
+
+    /// Asks the window to open the "add another account" email prompt (ADR 0063). The window owns
+    /// the prompt; the state only raises the request, so this crate stays free of UI.
+    pub fn request_add_account(&mut self, cx: &mut Context<Self>) {
+        cx.emit(AppEvent::AddAccount);
+        cx.notify();
+    }
+
+    /// Run another Microsoft account beside this one (ADR 0063). Asks Microsoft which path the
+    /// email is on, records the account in the account list, adopts its context into the named
+    /// account's own folder so the next start opens its sign-in browser, then relaunches. The new
+    /// account signs in after that relaunch; this only records the intent to add it, so the home
+    /// account's session is never touched.
+    pub fn add_account(&mut self, email: String, cx: &mut Context<Self>) {
+        let email = email.trim().to_owned();
+        if email.is_empty() || self.relaunching {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            // reqwest needs a Tokio runtime; GPUI's executor only waits for the result.
+            let lookup_email = email.clone();
+            let realm = match app_base::runtime::spawn(async move {
+                session::user_realm::lookup_realm(&lookup_email).await
+            })
+            .await
+            {
+                Ok(Ok(realm)) => Some(realm),
+                Ok(Err(_)) | Err(_) => None,
+            };
+            this.update(cx, |state, cx| state.finish_add_account(&email, realm, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// `realm` is `None` when nobody answered the lookup; the work path is the safe default, since
+    /// a work email that was misread as personal still signs in and can be corrected, while the
+    /// reverse would send a consumer account down a work bootstrap.
+    fn finish_add_account(
+        &mut self,
+        email: &str,
+        realm: Option<session::RealmKind>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.relaunching {
+            return;
+        }
+        let context = match realm {
+            Some(session::RealmKind::Personal) => crate::account_context::TeamsContext::Personal,
+            _ => crate::account_context::TeamsContext::Work,
+        };
+        let Some(path) = crate::accounts::Accounts::path(&self.account) else {
+            self.raise_notice(
+                app_base::ui_locale::tr("notice.generic_detail")
+                    .replace("%{detail}", "the account list has no folder yet"),
+                None,
+                cx,
+            );
+            return;
+        };
+        let mut accounts = crate::accounts::Accounts::load(&path);
+        let account = crate::accounts::TeamsAccount {
+            id: crate::accounts::Accounts::id_for(email, context),
+            name: email.to_owned(),
+            email: email.to_owned(),
+            context,
+        };
+        if !accounts.add(account.clone()) {
+            self.raise_notice(
+                app_base::ui_locale::tr("notice.generic_detail")
+                    .replace("%{detail}", &format!("{email} is already added")),
+                None,
+                cx,
+            );
+            return;
+        }
+        if let Err(error) = accounts.save(&path) {
+            self.raise_notice(
+                app_base::ui_locale::tr("notice.generic_detail").replace(
+                    "%{detail}",
+                    &format!("the account list could not be saved: {error}"),
+                ),
+                None,
+                cx,
+            );
+            return;
+        }
+        // Adopt the context into the named account's folder so the next start finds it and opens
+        // its sign-in browser instead of the cold-start prompt (load_or_detect_existing reads it).
+        let named = account.account(false);
+        self.relaunching = true;
+        let adopted = match context {
+            crate::account_context::TeamsContext::Personal => {
+                crate::account_context::try_adopt_personal(&named, email, None)
+            }
+            crate::account_context::TeamsContext::Work => {
+                crate::account_context::try_adopt_work(&named, email)
+            }
+        };
+        match adopted {
+            Ok(_) => self.relaunch_process(cx, "add account", true, false),
+            Err(error) => self.relaunch_failed(cx, "add account", &error.to_string()),
         }
     }
 }

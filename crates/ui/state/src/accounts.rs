@@ -169,6 +169,27 @@ impl Accounts {
             active: None,
         }
     }
+
+    /// The slug id a new account with this email and context gets (see [`account_id`]).
+    pub fn id_for(email: &str, context: TeamsContext) -> String {
+        account_id(email, context)
+    }
+
+    /// Append `account` to the list. Returns `false`, leaving the list unchanged, when its id is
+    /// not a [`TeamsAccount::valid_id`] or an account with that id is already listed. Saving is
+    /// the caller's job, so a rejected append cannot leave a half-written file behind.
+    pub fn add(&mut self, account: TeamsAccount) -> bool {
+        if !TeamsAccount::valid_id(&account.id)
+            || self
+                .accounts
+                .iter()
+                .any(|existing| existing.id == account.id)
+        {
+            return false;
+        }
+        self.accounts.push(account);
+        true
+    }
 }
 
 /// A conservative slug for a new account id: the email's local part when there is one, else the
@@ -312,5 +333,29 @@ mod tests {
         );
         assert!(TeamsAccount::valid_id(&id));
         assert_eq!(id.chars().count(), 32);
+    }
+
+    #[test]
+    fn adding_appends_a_new_account_and_rejects_duplicates_and_bad_ids() {
+        let mut accounts = Accounts {
+            accounts: vec![account("ada", TeamsContext::Work)],
+            active: None,
+        };
+        let gna = account("gna", TeamsContext::Work);
+        assert!(accounts.add(gna.clone()));
+        assert_eq!(accounts.accounts.len(), 2);
+        // The same id twice is rejected and leaves the list untouched.
+        assert!(!accounts.add(gna));
+        assert_eq!(accounts.accounts.len(), 2);
+        // An id that is not a valid slug is rejected too.
+        assert!(!accounts.add(account("not a slug", TeamsContext::Work)));
+        assert_eq!(accounts.accounts.len(), 2);
+    }
+
+    #[test]
+    fn id_for_slugs_the_email_local_part() {
+        let id = Accounts::id_for("Ada.Lovelace@Example.test", TeamsContext::Work);
+        assert_eq!(id, "ada-lovelace");
+        assert!(TeamsAccount::valid_id(&id));
     }
 }

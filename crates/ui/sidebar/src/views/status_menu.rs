@@ -513,6 +513,7 @@ fn settings_more_menu(
     let zoom_app = app.clone();
     let ring_app = app.clone();
     let switch_account_app = app.clone();
+    let add_account_app = app.clone();
     let demo = app.read(cx).mode.demo;
     let popup = popup
         .min_w(px(MENU_WIDTH))
@@ -575,13 +576,22 @@ fn settings_more_menu(
     let popup = if demo {
         popup
     } else {
-        popup.separator().item(
-            PopupMenuItem::new(tr("status_menu.switch_account"))
-                .icon(menu_icon(IconName::LogOut).text_color(theme::red_soft()))
-                .on_click(move |_, _, cx| {
-                    switch_account_app.update(cx, |state, cx| state.switch_account(cx));
-                }),
-        )
+        popup
+            .separator()
+            .item(
+                PopupMenuItem::new(tr("status_menu.add_account"))
+                    .icon(menu_icon(IconName::UserPlus))
+                    .on_click(move |_, _, cx| {
+                        add_account_app.update(cx, |state, cx| state.request_add_account(cx));
+                    }),
+            )
+            .item(
+                PopupMenuItem::new(tr("status_menu.switch_account"))
+                    .icon(menu_icon(IconName::LogOut).text_color(theme::red_soft()))
+                    .on_click(move |_, _, cx| {
+                        switch_account_app.update(cx, |state, cx| state.switch_account(cx));
+                    }),
+            )
     };
     if !demo {
         return popup;

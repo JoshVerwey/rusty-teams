@@ -17,7 +17,7 @@ use super::calendar_view::CalendarView;
 use super::call_pop_out::on_share_view_keys;
 use super::calls_page::CallsPage;
 use super::chat_pop_out;
-use super::cold_start_email::ColdStartEmailPrompt;
+use super::cold_start_email::{ColdStartEmailPrompt, ColdStartEmailPromptEvent};
 use super::connection_banner::render_connection_banner;
 use super::conversation::{ConversationView, hosted_conversation};
 use super::dialog_overlay::render_task_dialog;
@@ -602,6 +602,9 @@ impl AppShell {
                 if matches!(event, AppEvent::Profile) {
                     this.open_profile_card(window, cx);
                 }
+                if matches!(event, AppEvent::AddAccount) {
+                    this.open_add_account_prompt(window, cx);
+                }
                 if shell_event(event) {
                     cx.notify();
                 }
@@ -671,7 +674,7 @@ impl AppShell {
             .read(cx)
             .mode
             .needs_email_prompt
-            .then(|| cx.new(|cx| ColdStartEmailPrompt::new(state.clone(), window, cx)));
+            .then(|| cx.new(|cx| ColdStartEmailPrompt::new(state.clone(), window, cx, false)));
         let mut shell = AppShell {
             meeting_banner: cx.new(|cx| meeting_banner::MeetingBanner::new(state.clone(), cx)),
             state,
@@ -1289,6 +1292,26 @@ impl AppShell {
         )
         .detach();
         self.shortcuts_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// Opens the "add another account" email prompt (ADR 0063) on demand. It reuses the cold-start
+    /// prompt in "adding" mode; cancelling clears the field so the window shows the account again.
+    fn open_add_account_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.email_prompt.is_some() {
+            return;
+        }
+        let prompt = cx.new(|cx| ColdStartEmailPrompt::new(self.state.clone(), window, cx, true));
+        cx.subscribe_in(
+            &prompt,
+            window,
+            |this, _, _: &ColdStartEmailPromptEvent, _, cx| {
+                this.email_prompt = None;
+                cx.notify();
+            },
+        )
+        .detach();
+        self.email_prompt = Some(prompt);
         cx.notify();
     }
 
