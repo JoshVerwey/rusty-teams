@@ -1,12 +1,14 @@
 //! Detects when Microsoft refuses work-only Teams resources for a personal (MSA) account,
 //! and reads the signed-in personal account name from the Teams Free page cache.
 
+use std::sync::LazyLock;
+
 use serde_json::Value;
 
-/// Personal ready check and account name from the Teams Free page's MSAL cache. Bearers never
-/// leave the page; only a fresh `auth.fl.teams` token and, when the cache names one, the signed-in
-/// account name come back.
-pub const PERSONAL_SIGN_IN_EXPRESSION: &str = r#"(async () => {
+/// The probe template. `__UNSEAL__` is replaced with [`crate::UNSEAL_SCRIPT`]: newer MSAL.js
+/// seals its localStorage cache, and the probe has to open sealed entries to see the signed-in
+/// account and the ready token.
+const PERSONAL_SIGN_IN_TEMPLATE: &str = r#"(async () => {
   const now = Date.now();
   let activeHome = null;
   const accounts = [];
@@ -25,11 +27,7 @@ pub const PERSONAL_SIGN_IN_EXPRESSION: &str = r#"(async () => {
     add(claims.email, home);
     add(claims.unique_name, home);
   };
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i) || '';
-    let entry;
-    try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; }
-    if (!entry || typeof entry !== 'object') continue;
+  const take = (key, entry) => {
     if (key.endsWith('active-account-filters') && entry.homeAccountId) activeHome = entry.homeAccountId;
     add(entry.username, entry.homeAccountId);
     add(entry.preferred_username, entry.homeAccountId);
@@ -37,13 +35,29 @@ pub const PERSONAL_SIGN_IN_EXPRESSION: &str = r#"(async () => {
     add(entry.email, entry.homeAccountId);
     fromClaims(entry.claims, entry.homeAccountId);
     fromClaims(entry.idTokenClaims, entry.homeAccountId);
-    if (entry.credentialType !== 'AccessToken') continue;
-    if (entry.tokenType && entry.tokenType !== 'Bearer') continue;
-    if (typeof entry.secret !== 'string' || !entry.secret) continue;
-    if (Number(entry.expiresOn) * 1000 <= now) continue;
+    if (entry.credentialType !== 'AccessToken') return;
+    if (entry.tokenType && entry.tokenType !== 'Bearer') return;
+    if (typeof entry.secret !== 'string' || !entry.secret) return;
+    if (Number(entry.expiresOn) * 1000 <= now) return;
     if (/auth\.fl\.teams\.microsoft\.com/i.test(entry.target || '')) {
       tokens.push(entry.homeAccountId || null);
     }
+  };
+  // Plain entries count as they are; sealed ones (id, nonce, data) are opened with the
+  // msal.cache.encryption cookie by the shared unseal script before they count.
+  const sealed = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const key = localStorage.key(i) || '';
+    let entry;
+    try { entry = JSON.parse(localStorage.getItem(key)); } catch (error) { continue; }
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.id && entry.nonce && entry.data) sealed.push([key, entry]);
+    else take(key, entry);
+  }
+  if (sealed.length) {
+    const unsealEntries = __UNSEAL__;
+    const memo = (window.__rustyTeamsUnsealed = window.__rustyTeamsUnsealed || new Map());
+    for (const [key, entry] of await unsealEntries(sealed, memo)) take(key, entry);
   }
   // Bind the name and the ready token to the same account. A token seen before the
   // active-account record must not mark another identity ready.
@@ -69,6 +83,12 @@ pub const PERSONAL_SIGN_IN_EXPRESSION: &str = r#"(async () => {
   const ready = tokens.some((tokenHome) => (home ? tokenHome === home : !tokenHome));
   return {ready, account: named ? named.name : null};
 })()"#;
+
+/// Personal ready check and account name from the Teams Free page's MSAL cache. Bearers never
+/// leave the page; only a fresh `auth.fl.teams` token and, when the cache names one, the signed-in
+/// account name come back.
+pub static PERSONAL_SIGN_IN_EXPRESSION: LazyLock<String> =
+    LazyLock::new(|| PERSONAL_SIGN_IN_TEMPLATE.replace("__UNSEAL__", crate::UNSEAL_SCRIPT));
 
 /// What the Teams Free page reports about its session.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -297,9 +317,10 @@ mod tests {
                    key(i) {{ return [...store.keys()][i]; }},
                    getItem(k) {{ return store.get(k) ?? null; }}
                  }};
-                 Promise.resolve({PERSONAL_SIGN_IN_EXPRESSION}).then((value) => {{
+                 Promise.resolve({}).then((value) => {{
                    process.stdout.write(JSON.stringify(value));
-                 }});"
+                 }});",
+                PERSONAL_SIGN_IN_EXPRESSION.as_str()
             );
             let output = std::process::Command::new("node")
                 .args(["-e", &script])
@@ -415,6 +436,94 @@ mod tests {
         assert_eq!(
             check_personal_account(Some("ada@example.test"), &unkeyed),
             PersonalAccountCheck::Unverified
+        );
+    }
+
+    #[test]
+    fn the_page_report_opens_sealed_entries() {
+        let fresh = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600)
+            .to_string();
+        // Seal a token and an account entry the way MSAL.js does: HKDF over the
+        // msal.cache.encryption key with the entry nonce as salt and the client id from the
+        // storage key as info, then AES-GCM with a zero IV. The probe has to open both before
+        // it can name the account or call it ready.
+        let script = format!(
+            r#"(async () => {{
+                function b64url(bytes) {{
+                    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+                }}
+                const sealing = {{
+                    id: "11111111-2222-3333-4444-555555555555",
+                    key: b64url(Uint8Array.from({{length: 32}}, (_, index) => index + 1)),
+                }};
+                global.document = {{cookie: "msal.cache.encryption=" + encodeURIComponent(JSON.stringify(sealing))}};
+                global.window = {{}};
+                const bytes = (text) => Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(text.length / 4) * 4, "=")), (character) => character.charCodeAt(0));
+                const base = await crypto.subtle.importKey("raw", bytes(sealing.key), "HKDF", false, ["deriveKey"]);
+                // MSAL seals every entry under its own nonce, which is also the HKDF salt, and
+                // binds it to the client id in its storage key, or to an empty context when the
+                // key has none. Seal each entry the same way so the probe can open it.
+                const seal = async (key, entry) => {{
+                    const nonce = crypto.getRandomValues(new Uint8Array(16));
+                    const match = String(key).match(/[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}/i);
+                    const context = match ? match[0] : "";
+                    const derived = await crypto.subtle.deriveKey(
+                        {{name: "HKDF", salt: nonce, hash: "SHA-256", info: new TextEncoder().encode(context)}},
+                        base, {{name: "AES-GCM", length: 256}}, false, ["encrypt"]);
+                    return JSON.stringify({{
+                        id: sealing.id,
+                        nonce: b64url(nonce),
+                        data: b64url(new Uint8Array(await crypto.subtle.encrypt(
+                            {{name: "AES-GCM", iv: new Uint8Array(12)}}, derived, new TextEncoder().encode(JSON.stringify(entry))))),
+                    }});
+                }};
+                const tokenKey = "msal.client.token.keys.aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+                const accountKey = "msal.client.account";
+                const token = await seal(tokenKey, {{credentialType: "AccessToken", tokenType: "Bearer", secret: "t", expiresOn: "{fresh}", target: "https://auth.fl.teams.microsoft.com", homeAccountId: "home-a"}});
+                const account = await seal(accountKey, {{username: "ada@example.test", homeAccountId: "home-a"}});
+                const store = new Map([
+                    [tokenKey, token],
+                    [accountKey, account],
+                    ["msal.active-account-filters", JSON.stringify({{homeAccountId: "home-a"}})],
+                ]);
+                global.localStorage = {{
+                    get length() {{ return store.size; }},
+                    key(i) {{ return [...store.keys()][i]; }},
+                    getItem(k) {{ return store.get(k) ?? null; }},
+                }};
+                const value = await {};
+                process.stdout.write(JSON.stringify(value));
+            }})().catch((error) => {{ console.error(error); process.exit(1); }});"#,
+            PERSONAL_SIGN_IN_EXPRESSION.as_str()
+        );
+        let output = std::process::Command::new("node")
+            .args(["-e", &script])
+            .output()
+            .expect("node runs the Teams Free page probe");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let sign_in = parse_personal_sign_in(&serde_json::from_slice(&output.stdout).unwrap());
+        assert_eq!(
+            sign_in,
+            PersonalSignIn {
+                ready: true,
+                account: Some("ada@example.test".into())
+            }
+        );
+        assert_eq!(
+            check_personal_account(Some("ada@example.test"), &sign_in),
+            PersonalAccountCheck::Match
+        );
+        assert_eq!(
+            ready_personal_account(&sign_in).as_deref(),
+            Some("ada@example.test")
         );
     }
 }

@@ -20,8 +20,13 @@ const PERSONAL_FETCH_HOSTS: &[HostRule] = &[
     HostRule::Exact("apac.presence.teams.live.com"),
 ];
 
-pub(super) const PERSONAL_COOKIE_FETCH: &str =
-    include_str!("../../assets/personal_cookie_fetch.js");
+/// The page-fetch script with the shared unseal script inlined: newer MSAL.js seals its
+/// localStorage cache, and the bearer lookup has to open sealed entries to find the token.
+pub(super) static PERSONAL_COOKIE_FETCH: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        include_str!("../../assets/personal_cookie_fetch.js")
+            .replace("__UNSEAL__", session::UNSEAL_SCRIPT)
+    });
 
 pub(crate) fn is_allowed_personal_fetch_url(url: &str) -> bool {
     session::trusted_url::may_carry_credentials(url)
@@ -52,7 +57,7 @@ impl MessageTransport for PersonalCookieTransport {
             .session
             .run_page_script(
                 App::Personal,
-                PERSONAL_COOKIE_FETCH,
+                &PERSONAL_COOKIE_FETCH,
                 &skype_fetch_args(&request),
                 request.method != session::Method::Get,
             )

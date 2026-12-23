@@ -5,9 +5,12 @@ try {
   // Both attempts share the download deadline. The authz request has its own timeout.
   const signal = args.timeoutMs ? AbortSignal.timeout(args.timeoutMs) : undefined;
   const cache = (window.__rustyTeamsPersonalSkype = window.__rustyTeamsPersonalSkype || {});
-  const activeHomeAccountId = () => {
-    let activeHome = null;
-    const homes = [];
+  // Newer MSAL.js seals its localStorage cache: AES-GCM under a key from the
+  // msal.cache.encryption cookie. Plain entries are read directly; sealed entries (id, nonce,
+  // data) are opened by the shared unseal script, so the bearer lookup sees both.
+  const collectEntries = async () => {
+    const sealed = [];
+    const entries = [];
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i) || "";
       let entry;
@@ -17,6 +20,20 @@ try {
         continue;
       }
       if (!entry || typeof entry !== "object") continue;
+      if (entry.id && entry.nonce && entry.data) sealed.push([key, entry]);
+      else entries.push([key, entry]);
+    }
+    if (sealed.length) {
+      const unsealEntries = __UNSEAL__;
+      const memo = (window.__rustyTeamsUnsealed = window.__rustyTeamsUnsealed || new Map());
+      for (const pair of await unsealEntries(sealed, memo)) entries.push(pair);
+    }
+    return entries;
+  };
+  const activeHomeAccountId = (entries) => {
+    let activeHome = null;
+    const homes = [];
+    for (const [key, entry] of entries) {
       if (key.endsWith("active-account-filters") && entry.homeAccountId) {
         activeHome = entry.homeAccountId;
       }
@@ -33,19 +50,12 @@ try {
     return { home: homes.length === 1 ? homes[0] : null, ambiguous: false };
   };
 
-  const findBearer = (pattern, now, identity) => {
+  const findBearer = (pattern, now, identity, entries) => {
     if (identity && identity.ambiguous) return null;
     const requiredHome = identity ? identity.home : null;
     let bearer = null;
     let bestExpires = 0;
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      let entry;
-      try {
-        entry = JSON.parse(localStorage.getItem(key));
-      } catch (error) {
-        continue;
-      }
+    for (const [, entry] of entries) {
       if (
         !entry ||
         entry.credentialType !== "AccessToken" ||
@@ -74,7 +84,8 @@ try {
   // Requests run side by side; those without a token wait for the one that is fetching it.
   // Bind cached tokens to the active MSAL homeAccountId so an account switch never reuses
   // another account's SkypeToken or bearer.
-  const currentIdentity = activeHomeAccountId();
+  const entries = await collectEntries();
+  const currentIdentity = activeHomeAccountId(entries);
   const acquireSkype = (forceRefresh) => {
     if (currentIdentity.ambiguous) {
       return { error: { status: 0, body: "ambiguous active account on the personal page" } };
@@ -109,7 +120,7 @@ try {
 
   const fetchSkype = async (identity) => {
     const now = Date.now();
-    const bearer = findBearer(/auth\.fl\.teams\.microsoft\.com/i, now, identity);
+    const bearer = findBearer(/auth\.fl\.teams\.microsoft\.com/i, now, identity, entries);
     if (!bearer) {
       return { error: { status: 0, body: "no auth.fl.teams access token on the personal page" } };
     }
@@ -146,7 +157,7 @@ try {
     const amsUrl = answer.regionGtms && answer.regionGtms.ams;
     // Only publish into the shared cache if this identity is still active, so a late
     // overlapping acquisition from a previous account cannot clobber the active token.
-    const latest = activeHomeAccountId();
+    const latest = activeHomeAccountId(await collectEntries());
     if (!latest.ambiguous && latest.home === identity.home) {
       cache.token = skype;
       cache.homeAccountId = identity.home;
@@ -161,7 +172,7 @@ try {
     if (!forceRefresh && cache.imageAuthExpires && cache.imageAuthExpires > now + 60000) {
       return { ok: true };
     }
-    const mtBearer = findBearer(/mtsvc\.fl\.teams\.microsoft\.com/i, now, currentIdentity);
+    const mtBearer = findBearer(/mtsvc\.fl\.teams\.microsoft\.com/i, now, currentIdentity, entries);
     if (!mtBearer) {
       return { error: { status: 0, body: "no mtsvc.fl.teams access token on the personal page" } };
     }
@@ -226,7 +237,7 @@ try {
     }
     // Middle-tier (/api/mt/…) needs the mtsvc MSAL access token from page storage.
     if (/\/api\/mt\//i.test(args.url || "")) {
-      const mtBearer = findBearer(/mtsvc\.fl\.teams\.microsoft\.com/i, now, currentIdentity);
+      const mtBearer = findBearer(/mtsvc\.fl\.teams\.microsoft\.com/i, now, currentIdentity, entries);
       if (!mtBearer) {
         return { error: { status: 0, body: "no mtsvc.fl.teams access token on the personal page" } };
       }
