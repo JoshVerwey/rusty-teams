@@ -294,6 +294,8 @@ pub struct AppState {
     pub account_unread: HashMap<String, HashSet<String>>,
     /// Ids of accounts that refuse to renew their session until the user signs in.
     pub account_sign_in: HashSet<String>,
+    /// Id of the account the window shows; the switcher checks that row. Kept equal across states.
+    pub active_account: Option<String>,
     pub pending_jump: Option<MessageJump>,
     /// A message link waiting until a sync brings its conversation into the sidebar.
     pub pending_link: Option<crate::call::remote_command::PendingLink>,
@@ -612,6 +614,7 @@ impl AppState {
             accounts: Vec::new(),
             account_unread: HashMap::new(),
             account_sign_in: HashSet::new(),
+            active_account: None,
             pending_jump: None,
             pending_link: None,
             cards: CardState::default(),

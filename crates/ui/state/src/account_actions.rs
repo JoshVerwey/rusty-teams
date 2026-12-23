@@ -34,6 +34,11 @@ impl AppState {
         self.account_sign_in.contains(account_id)
     }
 
+    /// Whether `account_id` is the account the window shows; the switcher checks that row.
+    pub fn account_is_active(&self, account_id: &str) -> bool {
+        self.active_account.as_deref() == Some(account_id)
+    }
+
     /// Whether any account in the switcher needs the user to sign in again.
     pub fn any_account_needs_sign_in(&self) -> bool {
         self.switchable_accounts()
@@ -82,6 +87,7 @@ mod tests {
         cx.update(|cx| {
             app.update(cx, |state, _| {
                 state.accounts = vec![account("ada"), account("gna")];
+                state.active_account = Some("gna".to_owned());
                 state
                     .account_unread
                     .entry("gna".into())
@@ -98,6 +104,8 @@ mod tests {
                 assert!(state.account_needs_sign_in("ada"));
                 assert!(!state.account_needs_sign_in("gna"));
                 assert!(state.any_account_needs_sign_in());
+                assert!(state.account_is_active("gna"));
+                assert!(!state.account_is_active("ada"));
             });
         });
     }

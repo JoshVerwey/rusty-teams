@@ -289,7 +289,7 @@ fn status_menu(
             header(&header_context, cx)
         }))
         .separator();
-    org_items(popup, &context.app, cx)
+    account_items(org_items(popup, &context.app, cx), &context.app, cx)
         .submenu_with_icon(
             Some(status_icon(context.summary.presence)),
             row_label,
@@ -358,6 +358,58 @@ fn org_items(popup: PopupMenu, app: &Entity<AppState>, cx: &mut Context<PopupMen
                     .checked(active)
                     .on_click(move |_, _, cx| {
                         app.update(cx, |state, cx| state.switch_org(&org, None, cx));
+                    }),
+                )
+            },
+        )
+        .separator()
+}
+
+/// One row per signed-in account (ADR 0063): the shown one checked, the others with their count of
+/// chats with new messages; picking another shows it in place while the rest keep syncing.
+fn account_items(
+    popup: PopupMenu,
+    app: &Entity<AppState>,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let state = app.read(cx);
+    let rows: Vec<_> = state
+        .switchable_accounts()
+        .iter()
+        .map(|account| {
+            (
+                account.id.clone(),
+                account.name.clone(),
+                state.account_is_active(&account.id),
+                state.account_unread_count(&account.id),
+                state.account_needs_sign_in(&account.id),
+            )
+        })
+        .collect();
+    if rows.is_empty() {
+        return popup;
+    }
+    rows.into_iter()
+        .fold(
+            popup,
+            |popup, (account_id, name, active, unread, sign_in)| {
+                let app = app.clone();
+                popup.item(
+                    PopupMenuItem::element(move |_, _| {
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .child(div().min_w_0().truncate().child(name.clone()))
+                            .when(sign_in, |row| row.child(sign_in_sign("account-sign-in")))
+                            .child(div().flex_1())
+                            .when(unread > 0, |row| {
+                                row.child(count_badge(unread.min(u32::MAX as usize) as u32, false))
+                            })
+                    })
+                    .checked(active)
+                    .on_click(move |_, _, cx| {
+                        app.update(cx, |state, cx| state.show_account(&account_id, cx));
                     }),
                 )
             },

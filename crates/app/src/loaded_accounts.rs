@@ -58,6 +58,10 @@ pub fn install(
         opened.push((account, state));
     }
     let shown = shown.or_else(|| opened.first().map(|(_, state)| state.clone()))?;
+    let shown_id = opened
+        .iter()
+        .find(|(_, state)| *state == shown)
+        .map(|(account, _)| account.id.clone());
     // The account list reaches every state, as the org list does for guest orgs, so the sidebar's
     // switcher can read it from whichever state the window shows.
     let list: Vec<TeamsAccount> = opened.iter().map(|(account, _)| account.clone()).collect();
@@ -88,6 +92,11 @@ pub fn install(
         state.set_shown(true);
         cx.notify();
     });
+    if let Some(shown_id) = shown_id {
+        accounts.update(cx, |accounts, cx| {
+            accounts.set_active_account(&shown_id, cx);
+        });
+    }
     cx.set_global(AppHandle(shown.clone()));
     Some(accounts)
 }
@@ -170,6 +179,14 @@ impl LoadedAccounts {
                 cx.emit(AppEvent::Status);
                 cx.notify();
             });
+            let active_id = self
+                .accounts
+                .iter()
+                .find(|account| account.state == target)
+                .map(|account| account.account.id.clone());
+            if let Some(active_id) = active_id {
+                self.set_active_account(&active_id, cx);
+            }
             cx.set_global(AppHandle(target.clone()));
             if let Some(center) = crate::views::shell::notification_center(cx) {
                 center.update(cx, |center, cx| center.show(&target, cx));
@@ -228,6 +245,19 @@ impl LoadedAccounts {
                     state
                         .account_unread
                         .insert(account_id.clone(), chats.clone());
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    /// Marks `account_id` as the shown account in every state, so the switcher checks the right
+    /// row whichever state the sidebar reads from.
+    fn set_active_account(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        for state in self.states() {
+            state.update(cx, |state, cx| {
+                if state.active_account.as_deref() != Some(account_id) {
+                    state.active_account = Some(account_id.to_owned());
                     cx.notify();
                 }
             });
