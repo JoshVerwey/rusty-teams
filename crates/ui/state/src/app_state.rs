@@ -170,6 +170,8 @@ pub enum AppEvent {
     OrgMessage(crate::org_watch::OrgMessage),
     /// For the window: show another org, or leave a refused one.
     Org(crate::org_actions::OrgRequest),
+    /// For the window: show another account in place (ADR 0063).
+    Account(crate::account_actions::AccountRequest),
     /// User-visible state changed and no more specific event applies.
     /// Prefer [`AppState::changed`]. Plain `notify` stays for presence, typing,
     /// and call timers/chrome (call windows still observe those).
@@ -285,6 +287,13 @@ pub struct AppState {
     pub org_opener: Option<crate::backend::OrgOpener>,
     /// Another loaded org holds the call: one call at a time across orgs, like Teams.
     pub call_elsewhere: bool,
+    /// Every signed-in Microsoft account (ADR 0063); the window shows one of them and the
+    /// sidebar's account switcher lists them. Kept equal across an install's states.
+    pub accounts: Vec<crate::accounts::TeamsAccount>,
+    /// Chats with new messages per account that is not open, for the account switcher badge.
+    pub account_unread: HashMap<String, HashSet<String>>,
+    /// Ids of accounts that refuse to renew their session until the user signs in.
+    pub account_sign_in: HashSet<String>,
     pub pending_jump: Option<MessageJump>,
     /// A message link waiting until a sync brings its conversation into the sidebar.
     pub pending_link: Option<crate::call::remote_command::PendingLink>,
@@ -600,6 +609,9 @@ impl AppState {
             shown: true,
             org_opener: None,
             call_elsewhere: false,
+            accounts: Vec::new(),
+            account_unread: HashMap::new(),
+            account_sign_in: HashSet::new(),
             pending_jump: None,
             pending_link: None,
             cards: CardState::default(),
